@@ -1,0 +1,6 @@
+
+# pixi environments
+.pixi
+*.egg-info
+landsat_data
+modis_data
