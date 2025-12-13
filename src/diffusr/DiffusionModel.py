@@ -6,31 +6,22 @@ from diffusr.angle_encoder import angle_encoder
 from diffusr.TimeEmbedding import TimeEmbedding
 from diffusr.transformer_block import TransformerBlock
 from diffusr.landsat_decoder import LandsatDecoder
+
 class DiffusionModel(nn.Module):
     def __init__(
         self,
-        # Encoder parameters
         landsat_channels=6,
         modis_250_channels=2,
         modis_500_channels=4,
         embedding_dim=512,
         patch_size=8,
-        
-        # Transformer parameters
         n_layers=6,
         n_heads=8,
         dropout=0.1,
-        
-        # Time embedding parameters
         time_dim=256,
-        
-        # Decoder parameters
         out_channels=6
     ):
         super().__init__()
-        
-        # 1. Encoders
-        
         
         self.landsat_encoder = LandsatEncoder(
             in_channels=landsat_channels,
@@ -54,9 +45,6 @@ class DiffusionModel(nn.Module):
             time_dim=time_dim
         )
         
-        # 2. Transformer Blocks
-        
-        
         self.transformer_blocks = nn.ModuleList([
             TransformerBlock(
                 n_embd=embedding_dim,
@@ -66,55 +54,47 @@ class DiffusionModel(nn.Module):
             for _ in range(n_layers)
         ])
         
-        # 3. Decoder
-        
-        
         self.decoder = LandsatDecoder(
             embedding_dim=embedding_dim,
             out_channels=out_channels
         )
     
     def forward(self, landsat_noisy, modis_250, modis_500, angles_modis, angles_landsat, timesteps):
-        """
-        Forward pass of the diffusion model
         
-        Args:
-            landsat_noisy: [B, 6, 256, 256] - noisy Landsat image at timestep t
-            modis_250: [B, 2, 32, 32] - MODIS 250m bands
-            modis_500: [B, 4, 16, 16] - MODIS 500m bands
-            angles_modis: [B, 4] - MODIS viewing angles
-            angles_landsat: [B, 4] - Landsat viewing angles
-            timesteps: [B] - diffusion timesteps
-            
-        Returns:
-            predicted_noise: [B, 6, 256, 256] - predicted noise
-        """
-        
-        # 1. Encode Landsat (noisy)
+        # Encode inputs
         landsat_tokens = self.landsat_encoder(landsat_noisy)  # [B, 1024, 512]
-        
-        # 2. Encode MODIS
         modis_tokens = self.modis_encoder(modis_250, modis_500)  # [B, 1280, 512]
-        
-        # 3. Encode Angles
         angle_tokens = self.angle_encoder(angles_modis, angles_landsat)  # [B, 2, 512]
-        
-        # 4. Encode Time
         time_emb = self.time_embedding(timesteps)  # [B, 512]
         
-        # 5. Create context (MODIS + angles)
         context = torch.cat([modis_tokens, angle_tokens], dim=1)  # [B, 1282, 512]
         
-        # 6. Pass through Transformer blocks
-        out = landsat_tokens
-        for block in self.transformer_blocks:
-            out = block(out, context, time_emb)  # [B, 1024, 512]
+        skip_connections = []
+        skip_connections.append(landsat_tokens)  # [B, 1024, 512]
         
-        # 7. Decode to predict noise
-        predicted_noise = self.decoder(out)  # [B, 6, 256, 256]
+        out = landsat_tokens  # [B, 1024, 512]
+        
+        # Encoder path
+        for i in range(len(self.transformer_blocks) // 2):
+            out = self.transformer_blocks[i](out, context, time_emb)  # [B, 1024, 512]
+            skip_connections.append(out)  # [B, 1024, 512]
+        
+        # Bottleneck
+        bottleneck_idx = len(self.transformer_blocks) // 2
+        out = self.transformer_blocks[bottleneck_idx](out, context, time_emb)  # [B, 1024, 512]
+        
+        # Decoder path
+        for i in range(len(self.transformer_blocks) // 2 + 1, len(self.transformer_blocks)):
+            skip = skip_connections.pop()  # [B, 1024, 512]
+            out = torch.cat([out, skip], dim=-1)  # [B, 1024, 1024]
+            out = self.transformer_blocks[i](out, context, time_emb)  # [B, 1024, 512]
+        
+        # Final decoder
+        final_skip = skip_connections.pop()  # [B, 1024, 512]
+        out = torch.cat([out, final_skip], dim=-1)  # [B, 1024, 1024]
+        predicted_noise = self.decoder(out,modis_250,modis_500)  # [B, 6, 256, 256]
         
         return predicted_noise
-
 
 # Test the full model
 if __name__ == "__main__":

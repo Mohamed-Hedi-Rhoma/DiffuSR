@@ -8,7 +8,9 @@ class LandsatEncoder(nn.Module):
 
         self.patch_size = patch_size
         self.embedding_dim = embedding_dim
-
+        
+        self.pos_embd = nn.Parameter(torch.randn(1, 1024, embedding_dim))
+        
         self.patch_embd = nn.Conv2d(
             in_channels=in_channels,
             out_channels=embedding_dim,
@@ -21,6 +23,8 @@ class LandsatEncoder(nn.Module):
         out = self.patch_embd(x)
 
         out = out.reshape(batch_size, self.embedding_dim, -1)
-        out = out.transpose(1, 2)
-
+        out = out.transpose(1, 2)  # [B, 1024, 512]
+        
+        out = out + self.pos_embd  # [B, 1024, 512] + [1, 1024, 512]
+        
         return out

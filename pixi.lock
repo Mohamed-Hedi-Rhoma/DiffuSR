@@ -221,6 +221,7 @@ environments:
       - conda: https://conda.anaconda.org/conda-forge/noarch/sympy-1.14.0-pyh2585a3b_105.conda
       - conda: https://conda.anaconda.org/conda-forge/linux-64/tbb-2022.3.0-h8d10470_1.conda
       - conda: https://conda.anaconda.org/conda-forge/linux-64/tk-8.6.13-noxft_ha0e22de_103.conda
+      - conda: https://conda.anaconda.org/conda-forge/noarch/torch-ema-0.3-pyhd8ed1ab_1.conda
       - conda: https://conda.anaconda.org/conda-forge/linux-64/torchvision-0.24.0-cpu_py313_h15f1a6a_2.conda
       - conda: https://conda.anaconda.org/conda-forge/linux-64/torchvision-extra-decoders-0.0.2-py313h2d601b6_4.conda
       - conda: https://conda.anaconda.org/conda-forge/linux-64/tornado-6.5.2-py313h07c4f96_2.conda
@@ -686,7 +687,7 @@ packages:
 - pypi: .
   name: diffusr
   version: 0.1.0
-  sha256: cce62c014177c927b8465d33b6b164c23656891501f83869febbb9f4f7dde5d1
+  sha256: a53b3c7a12a1ddbe842d9782987fb4be606fa7943cda36ce0af1131fa630b7f0
   requires_python: '>=3.11'
   editable: true
 - conda: https://conda.anaconda.org/conda-forge/linux-64/double-conversion-3.3.1-h5888daf_0.conda
@@ -3328,6 +3329,18 @@ packages:
   purls: []
   size: 3284905
   timestamp: 1763054914403
+- conda: https://conda.anaconda.org/conda-forge/noarch/torch-ema-0.3-pyhd8ed1ab_1.conda
+  sha256: 588f8401811e97cebb2f73f6523758ad78eb5c2c486cdfcf843e485dd473b7c8
+  md5: 4b5d52905ca60bc948a36b51c6d7e210
+  depends:
+  - python >=3.9
+  - pytorch
+  license: MIT
+  license_family: MIT
+  purls:
+  - pkg:pypi/torch-ema?source=hash-mapping
+  size: 11661
+  timestamp: 1734940134049
 - conda: https://conda.anaconda.org/conda-forge/linux-64/torchvision-0.24.0-cpu_py313_h15f1a6a_2.conda
   sha256: 0efa0d3f385d924503216db352d18582b4125013996095e445d515c157550759
   md5: c02e2945422faba48eb4a288faeeb20b

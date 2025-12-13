@@ -25,7 +25,8 @@ class MODISEncoder(nn.Module):
         self.group_norm2_500 = nn.GroupNorm(num_groups=32, num_channels=256)
         
         self.conv3_500 = nn.Conv2d(in_channels=256, out_channels=embedding_dim, stride=1, kernel_size=1, padding=0)
-    
+        self.pos_embd_250 = nn.Parameter(torch.randn(1, 1024, embedding_dim))
+        self.pos_embd_500 = nn.Parameter(torch.randn(1, 256, embedding_dim))
     def forward(self, x_250, x_500):
         batch_size = x_250.size(0)
         
@@ -42,7 +43,7 @@ class MODISEncoder(nn.Module):
         # Tokenize: [B, 512, 32, 32] -> [B, 512, 1024] -> [B, 1024, 512]
         out_250 = out_250.reshape(batch_size, 512, -1)
         out_250 = out_250.transpose(1, 2)
-        
+        out_250 = out_250 + self.pos_embd_250
         # Encode MODIS 500m
         out_500 = self.conv1_500(x_500)
         out_500 = self.group_norm1_500(out_500)
@@ -56,7 +57,7 @@ class MODISEncoder(nn.Module):
         # Tokenize: [B, 512, 16, 16] -> [B, 512, 256] -> [B, 256, 512]
         out_500 = out_500.reshape(batch_size, 512, -1)
         out_500 = out_500.transpose(1, 2)
-        
+        out_500 = out_500 + self.pos_embd_500
         # Concatenate tokens from both resolutions
         out_modis = torch.cat([out_250, out_500], dim=1)
         

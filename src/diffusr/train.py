@@ -1,19 +1,52 @@
-import torch
-import torch.nn as nn
-import torch.nn.functional as F
-from torch.utils.data import DataLoader
-import os
-from tqdm import tqdm
-import matplotlib.pyplot as plt
-import numpy as np
-
 # Import your classes
 from diffusr.DiffusionModel import DiffusionModel
 from diffusr.CosineNoiseScheduler import CosineNoiseScheduler
 from diffusr.dataset.dataset import DiffuSR, unstandardize
 
 
-def train_one_epoch(model, dataloader, optimizer, scheduler, device, epoch):
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+from torch.utils.data import DataLoader
+from torch_ema import ExponentialMovingAverage
+from torch.optim.lr_scheduler import OneCycleLR
+from contextlib import nullcontext
+import os
+from tqdm import tqdm
+import matplotlib.pyplot as plt
+import numpy as np
+import random
+
+
+def load_checkpoint(checkpoint_path, model, optimizer, lr_scheduler, ema=None):
+    """Load checkpoint and resume training"""
+    print(f"\n{'='*80}")
+    print(f"LOADING CHECKPOINT FROM: {checkpoint_path}")
+    print(f"{'='*80}")
+    
+    checkpoint = torch.load(checkpoint_path, map_location='cpu', weights_only=False)
+    
+    model.load_state_dict(checkpoint['model_state_dict'])
+    optimizer.load_state_dict(checkpoint['optimizer_state_dict'])
+    lr_scheduler.load_state_dict(checkpoint['scheduler_state_dict'])
+    
+    if ema is not None and 'ema_state_dict' in checkpoint:
+        ema.load_state_dict(checkpoint['ema_state_dict'])
+    
+    start_epoch = checkpoint['epoch'] + 1
+    best_val_loss = checkpoint['best_val_loss']
+    patience_counter = checkpoint.get('patience_counter', 0)
+    
+    print(f"✓ Loaded checkpoint from epoch {checkpoint['epoch']}")
+    print(f"✓ Resuming from epoch {start_epoch}")
+    print(f"✓ Best validation loss so far: {best_val_loss:.6f}")
+    print(f"✓ Patience counter: {patience_counter}")
+    print(f"{'='*80}\n")
+    
+    return start_epoch, best_val_loss, patience_counter
+
+
+def train_one_epoch(model, dataloader, optimizer, lr_scheduler, noise_scheduler, device, epoch, ema=None):
     """Train for one epoch"""
     model.train()
     total_loss = 0
@@ -21,7 +54,6 @@ def train_one_epoch(model, dataloader, optimizer, scheduler, device, epoch):
     pbar = tqdm(dataloader, desc=f"Epoch {epoch} [Train]")
     
     for batch_idx, batch in enumerate(pbar):
-        # Move to device
         landsat_clean = batch['landsat_ref'].to(device)
         modis_250 = batch['modis_250_ref'].to(device)
         modis_500 = batch['modis_500_ref'].to(device)
@@ -29,179 +61,152 @@ def train_one_epoch(model, dataloader, optimizer, scheduler, device, epoch):
         angles_modis = batch['modis_angles'].to(device)
         
         batch_size = landsat_clean.shape[0]
-        
-        # Sample random timesteps for each image in batch
-        t = torch.randint(0, scheduler.timesteps, (batch_size,), device=device)
-        
-        # Sample noise
+        t = torch.randint(0, noise_scheduler.timesteps, (batch_size,), device=device)
         noise = torch.randn_like(landsat_clean)
+        landsat_noisy = noise_scheduler.add_noise(landsat_clean, noise, t)
         
-        # Add noise to clean Landsat
-        landsat_noisy = scheduler.add_noise(landsat_clean, noise, t)
-        
-        # Forward pass
-        predicted_noise = model(
-            landsat_noisy,
-            modis_250,
-            modis_500,
-            angles_modis,
-            angles_landsat,
-            t
-        )
-        
-        # Compute loss
+        predicted_noise = model(landsat_noisy, modis_250, modis_500, angles_modis, angles_landsat, t)
         loss = F.mse_loss(predicted_noise, noise)
         
-        # Backward pass
         optimizer.zero_grad()
         loss.backward()
-        
-        # Gradient clipping
         torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm=1.0)
-        
         optimizer.step()
+        lr_scheduler.step()
         
-        # Track loss
+        if ema is not None:
+            ema.update()
+        
         total_loss += loss.item()
-        pbar.set_postfix({'loss': loss.item()})
+        pbar.set_postfix({'loss': loss.item(), 'lr': optimizer.param_groups[0]['lr']})
     
     avg_loss = total_loss / len(dataloader)
     return avg_loss
 
 
 @torch.no_grad()
-def validate(model, dataloader, scheduler, device, epoch):
+def validate(model, dataloader, noise_scheduler, device, epoch, ema=None):
     """Validate the model"""
     model.eval()
     total_loss = 0
     
     pbar = tqdm(dataloader, desc=f"Epoch {epoch} [Val]")
     
-    for batch in pbar:
-        # Move to device
-        landsat_clean = batch['landsat_ref'].to(device)
-        modis_250 = batch['modis_250_ref'].to(device)
-        modis_500 = batch['modis_500_ref'].to(device)
-        angles_landsat = batch['landsat_angles'].to(device)
-        angles_modis = batch['modis_angles'].to(device)
-        
-        batch_size = landsat_clean.shape[0]
-        
-        # Sample random timesteps
-        t = torch.randint(0, scheduler.timesteps, (batch_size,), device=device)
-        
-        # Sample noise
-        noise = torch.randn_like(landsat_clean)
-        
-        # Add noise
-        landsat_noisy = scheduler.add_noise(landsat_clean, noise, t)
-        
-        # Forward pass
-        predicted_noise = model(
-            landsat_noisy,
-            modis_250,
-            modis_500,
-            angles_modis,
-            angles_landsat,
-            t
-        )
-        
-        # Compute loss
-        loss = F.mse_loss(predicted_noise, noise)
-        
-        total_loss += loss.item()
-        pbar.set_postfix({'loss': loss.item()})
+    context = ema.average_parameters() if ema is not None else nullcontext()
+    
+    with context:
+        for batch in pbar:
+            landsat_clean = batch['landsat_ref'].to(device)
+            modis_250 = batch['modis_250_ref'].to(device)
+            modis_500 = batch['modis_500_ref'].to(device)
+            angles_landsat = batch['landsat_angles'].to(device)
+            angles_modis = batch['modis_angles'].to(device)
+            
+            batch_size = landsat_clean.shape[0]
+            t = torch.randint(0, noise_scheduler.timesteps, (batch_size,), device=device)
+            noise = torch.randn_like(landsat_clean)
+            landsat_noisy = noise_scheduler.add_noise(landsat_clean, noise, t)
+            
+            predicted_noise = model(landsat_noisy, modis_250, modis_500, angles_modis, angles_landsat, t)
+            loss = F.mse_loss(predicted_noise, noise)
+            
+            total_loss += loss.item()
+            pbar.set_postfix({'loss': loss.item()})
     
     avg_loss = total_loss / len(dataloader)
     return avg_loss
 
 
 @torch.no_grad()
-def visualize_reconstruction(model, val_batch, scheduler, dataset, device, epoch, save_dir):
-    """
-    Generate a full reconstruction using the denoising process
-    """
+def visualize_reconstruction(model, val_batch, scheduler, dataset, device, epoch, save_dir, ema=None):
+    """Generate full reconstructions using proper denoising process"""
     model.eval()
     
-    # Take first sample from batch
-    modis_250 = val_batch['modis_250_ref'][:1].to(device)
-    modis_500 = val_batch['modis_500_ref'][:1].to(device)
-    angles_modis = val_batch['modis_angles'][:1].to(device)
-    angles_landsat = val_batch['landsat_angles'][:1].to(device)
-    landsat_gt = val_batch['landsat_ref'][:1].to(device)
+    print("\n" + "="*80)
+    print("STARTING VISUALIZATION")
+    print("="*80)
     
-    # Start from pure noise
-    x_t = torch.randn_like(landsat_gt)
+    num_samples = min(4, val_batch['landsat_ref'].shape[0])
     
-    # Denoise step by step (skip some steps for speed)
-    timesteps = list(range(scheduler.timesteps - 1, -1, -20))  # Every 20 steps
+    modis_250 = val_batch['modis_250_ref'][:num_samples].to(device)
+    modis_500 = val_batch['modis_500_ref'][:num_samples].to(device)
+    angles_modis = val_batch['modis_angles'][:num_samples].to(device)
+    angles_landsat = val_batch['landsat_angles'][:num_samples].to(device)
+    landsat_gt = val_batch['landsat_ref'][:num_samples].to(device)
     
-    for t_val in timesteps:
-        t = torch.tensor([t_val], device=device)
+    context = ema.average_parameters() if ema is not None else nullcontext()
+    
+    all_results = []
+    
+    with context:
+        for idx in range(num_samples):
+            m250 = modis_250[idx:idx+1]
+            m500 = modis_500[idx:idx+1]
+            ang_m = angles_modis[idx:idx+1]
+            ang_l = angles_landsat[idx:idx+1]
+            gt = landsat_gt[idx:idx+1]
+            
+            x_t = torch.randn_like(gt)
+            
+            for t_val in range(scheduler.timesteps - 1, -1, -1):
+                t = torch.tensor([t_val], device=device)
+                predicted_noise = model(x_t, m250, m500, ang_m, ang_l, t)
+                x_t = scheduler.remove_noise(x_t, predicted_noise, t)
+                
+                if torch.isnan(x_t).any():
+                    print(f"WARNING: NaN at t={t_val}")
+                    break
+            
+            all_results.append({'ground_truth': gt[0].cpu(), 'reconstructed': x_t[0].cpu()})
+    
+    # Visualization code
+    band_combinations = [
+        {'name': 'RGB (True Color)', 'bands': [2, 1, 0], 'labels': ['Red', 'Green', 'Blue']},
+        {'name': 'False Color NIR', 'bands': [3, 2, 1], 'labels': ['NIR', 'Red', 'Green']},
+        {'name': 'SWIR Composite', 'bands': [5, 4, 2], 'labels': ['SWIR2', 'SWIR1', 'Red']}
+    ]
+    
+    for combo in band_combinations:
+        fig, axes = plt.subplots(num_samples, 3, figsize=(15, 5 * num_samples))
         
-        # Predict noise
-        predicted_noise = model(
-            x_t,
-            modis_250,
-            modis_500,
-            angles_modis,
-            angles_landsat,
-            t
-        )
+        if num_samples == 1:
+            axes = axes.reshape(1, -1)
         
-        # Remove noise
-        x_t = scheduler.remove_noise(x_t, predicted_noise, t)
+        for idx, result in enumerate(all_results):
+            gt_denorm = unstandardize(result['ground_truth'], dataset.landsat_mean, dataset.landsat_std, dim=0)
+            recon_denorm = unstandardize(result['reconstructed'], dataset.landsat_mean, dataset.landsat_std, dim=0)
+            
+            composite_gt = torch.stack([gt_denorm[combo['bands'][0]], gt_denorm[combo['bands'][1]], gt_denorm[combo['bands'][2]]], dim=-1)
+            composite_gt = torch.clamp(composite_gt * 3, 0, 1)
+            
+            composite_recon = torch.stack([recon_denorm[combo['bands'][0]], recon_denorm[combo['bands'][1]], recon_denorm[combo['bands'][2]]], dim=-1)
+            composite_recon = torch.clamp(composite_recon * 3, 0, 1)
+            
+            diff = torch.abs(composite_gt - composite_recon)
+            
+            axes[idx, 0].imshow(composite_gt.numpy())
+            axes[idx, 0].set_title(f'Sample {idx+1}: Ground Truth')
+            axes[idx, 0].axis('off')
+            
+            axes[idx, 1].imshow(composite_recon.numpy())
+            axes[idx, 1].set_title(f'Reconstructed')
+            axes[idx, 1].axis('off')
+            
+            axes[idx, 2].imshow(diff.numpy())
+            axes[idx, 2].set_title(f'Absolute Difference')
+            axes[idx, 2].axis('off')
+        
+        plt.suptitle(f'Epoch {epoch} - {combo["name"]}', fontsize=16, y=0.995)
+        plt.tight_layout()
+        
+        os.makedirs(save_dir, exist_ok=True)
+        safe_name = combo['name'].replace(' ', '_').replace('(', '').replace(')', '').lower()
+        filename = f'reconstruction_epoch_{epoch:03d}_{safe_name}.png'
+        plt.savefig(os.path.join(save_dir, filename), dpi=150, bbox_inches='tight')
+        plt.close()
     
-    # Final result
-    reconstructed = x_t
-    
-    # Denormalize for visualization
-    landsat_gt_denorm = unstandardize(
-        landsat_gt[0].cpu(),
-        dataset.landsat_mean,
-        dataset.landsat_std,
-        dim=0
-    )
-    
-    reconstructed_denorm = unstandardize(
-        reconstructed[0].cpu(),
-        dataset.landsat_mean,
-        dataset.landsat_std,
-        dim=0
-    )
-    
-    # Create visualization (RGB bands: 2, 1, 0 = Red, Green, Blue)
-    fig, axes = plt.subplots(1, 3, figsize=(15, 5))
-    
-    # Ground truth
-    rgb_gt = torch.stack([landsat_gt_denorm[2], landsat_gt_denorm[1], landsat_gt_denorm[0]], dim=-1)
-    rgb_gt = torch.clamp(rgb_gt * 3, 0, 1)  # Scale for visualization
-    axes[0].imshow(rgb_gt.numpy())
-    axes[0].set_title('Ground Truth Landsat')
-    axes[0].axis('off')
-    
-    # Reconstructed
-    rgb_recon = torch.stack([reconstructed_denorm[2], reconstructed_denorm[1], reconstructed_denorm[0]], dim=-1)
-    rgb_recon = torch.clamp(rgb_recon * 3, 0, 1)
-    axes[1].imshow(rgb_recon.numpy())
-    axes[1].set_title('Reconstructed Landsat')
-    axes[1].axis('off')
-    
-    # Difference
-    diff = torch.abs(rgb_gt - rgb_recon)
-    axes[2].imshow(diff.numpy())
-    axes[2].set_title('Absolute Difference')
-    axes[2].axis('off')
-    
-    plt.suptitle(f'Epoch {epoch}')
-    plt.tight_layout()
-    
-    # Save
-    os.makedirs(save_dir, exist_ok=True)
-    plt.savefig(os.path.join(save_dir, f'reconstruction_epoch_{epoch:03d}.png'), dpi=150, bbox_inches='tight')
-    plt.close()
-    
-    print(f"✓ Saved visualization for epoch {epoch}")
+    print(f"✓ Saved visualizations for epoch {epoch}")
+    print("="*80 + "\n")
 
 
 def train(
@@ -216,67 +221,72 @@ def train(
     num_epochs=100,
     save_dir='checkpoints',
     vis_dir='visualizations',
-    patience=10
+    patience=10,
+    start_epoch=1,
+    best_val_loss=float('inf'),
+    patience_counter=0,
+    ema=None
 ):
     """Main training loop"""
     
     os.makedirs(save_dir, exist_ok=True)
     os.makedirs(vis_dir, exist_ok=True)
     
-    best_val_loss = float('inf')
-    patience_counter = 0
+    print(f"\n{'='*80}")
+    print(f"SAVE DIRECTORY: {save_dir}")
+    print(f"VISUALIZATION DIRECTORY: {vis_dir}")
+    print(f"{'='*80}\n")
     
-    # Get a fixed validation batch for visualization
     val_iter = iter(val_loader)
     fixed_val_batch = next(val_iter)
     
-    for epoch in range(1, num_epochs + 1):
+    for epoch in range(start_epoch, num_epochs + 1):
         print(f"\n{'='*50}")
         print(f"Epoch {epoch}/{num_epochs}")
         print(f"{'='*50}")
         
-        # Train
-        train_loss = train_one_epoch(model, train_loader, optimizer, noise_scheduler, device, epoch)
+        train_loss = train_one_epoch(model, train_loader, optimizer, lr_scheduler, noise_scheduler, device, epoch, ema)
         print(f"Train Loss: {train_loss:.6f}")
         
-        # Validate
-        val_loss = validate(model, val_loader, noise_scheduler, device, epoch)
+        val_loss = validate(model, val_loader, noise_scheduler, device, epoch, ema)
         print(f"Val Loss: {val_loss:.6f}")
         
-        # Learning rate scheduler step
-        lr_scheduler.step(val_loss)
         current_lr = optimizer.param_groups[0]['lr']
         print(f"Learning Rate: {current_lr:.6e}")
         
-        # Visualize every 5 epochs
-        if epoch % 5 == 0:
-            visualize_reconstruction(
-                model, fixed_val_batch, noise_scheduler, 
-                train_dataset, device, epoch, vis_dir
-            )
+        checkpoint = {
+            'epoch': epoch,
+            'model_state_dict': model.state_dict(),
+            'optimizer_state_dict': optimizer.state_dict(),
+            'scheduler_state_dict': lr_scheduler.state_dict(),
+            'train_loss': train_loss,
+            'val_loss': val_loss,
+            'best_val_loss': best_val_loss,
+            'patience_counter': patience_counter,
+            'ema_state_dict': ema.state_dict() if ema is not None else None
+        }
         
-        # Save ONLY if validation improves
+        latest_path = os.path.join(save_dir, 'latest_checkpoint.pth')
+        torch.save(checkpoint, latest_path)
+        print(f"✓ Saved checkpoint: {latest_path}")
+        
         if val_loss < best_val_loss:
             best_val_loss = val_loss
             patience_counter = 0
             
-            checkpoint = {
-                'epoch': epoch,
-                'model_state_dict': model.state_dict(),
-                'optimizer_state_dict': optimizer.state_dict(),
-                'scheduler_state_dict': lr_scheduler.state_dict(),
-                'train_loss': train_loss,
-                'val_loss': val_loss,
-                'best_val_loss': best_val_loss,
-            }
+            checkpoint['best_val_loss'] = best_val_loss
+            checkpoint['patience_counter'] = patience_counter
             
-            torch.save(checkpoint, os.path.join(save_dir, 'best_model.pth'))
-            print(f"✓ Saved best model (val_loss: {val_loss:.6f})")
+            best_path = os.path.join(save_dir, 'best_model.pth')
+            torch.save(checkpoint, best_path)
+            print(f"✓ NEW BEST MODEL! Saved to: {best_path} (val_loss: {val_loss:.6f})")
+            
+            print("\n🎨 Generating visualizations...")
+            visualize_reconstruction(model, fixed_val_batch, noise_scheduler, train_dataset, device, epoch, vis_dir, ema)
         else:
             patience_counter += 1
             print(f"No improvement for {patience_counter}/{patience} epochs")
         
-        # Early stopping
         if patience_counter >= patience:
             print(f"\n{'='*50}")
             print(f"Early stopping triggered at epoch {epoch}")
@@ -287,89 +297,91 @@ def train(
     print("\n" + "="*50)
     print("Training completed!")
     print(f"Best validation loss: {best_val_loss:.6f}")
+    print(f"Checkpoints saved in: {save_dir}")
+    print(f"Visualizations saved in: {vis_dir}")
     print("="*50)
 
 
-
 if __name__ == "__main__":
-    # Setup
+    seed = 30
+    random.seed(seed)
+    np.random.seed(seed)
+    torch.manual_seed(seed)
+    torch.cuda.manual_seed(seed)
+    torch.cuda.manual_seed_all(seed)
+    torch.backends.cudnn.deterministic = True
+    torch.backends.cudnn.benchmark = False
+    
     device = torch.device('cuda' if torch.cuda.is_available() else 'cpu')
     print(f"Using device: {device}")
+    print(f"Random seed: {seed}")
     
-    # Paths
     path_landsat = "/home/mrhouma/Documents/DiffuSR/landsat_data"
     path_modis = "/home/mrhouma/Documents/DiffuSR/modis_data"
     
-    # Create datasets
+    save_dir = '/home/mrhouma/Documents/DiffuSR/checkpoints'
+    vis_dir = '/home/mrhouma/Documents/DiffuSR/visualizations'
+    
     print("\nCreating datasets...")
-    train_dataset = DiffuSR(
-        path_landsat=path_landsat,
-        path_modis=path_modis,
-        split="train",
-        train_ratio=0.8,
-        val_ratio=0.1,
-        seed=42
-    )
+    train_dataset = DiffuSR(path_landsat=path_landsat, path_modis=path_modis, split="train", train_ratio=0.8, val_ratio=0.1, seed=seed)
+    val_dataset = DiffuSR(path_landsat=path_landsat, path_modis=path_modis, split="val", train_ratio=0.8, val_ratio=0.1, seed=seed)
     
-    val_dataset = DiffuSR(
-        path_landsat=path_landsat,
-        path_modis=path_modis,
-        split="val",
-        train_ratio=0.8,
-        val_ratio=0.1,
-        seed=42
-    )
-    
-    # Create dataloaders
-    train_loader = DataLoader(
-        train_dataset,
-        batch_size=4,
-        shuffle=True,
-        num_workers=4,
-        pin_memory=True
-    )
-    
-    val_loader = DataLoader(
-        val_dataset,
-        batch_size=4,
-        shuffle=False,
-        num_workers=4,
-        pin_memory=True
-    )
+    train_loader = DataLoader(train_dataset, batch_size=4, shuffle=True, num_workers=4, pin_memory=True)
+    val_loader = DataLoader(val_dataset, batch_size=4, shuffle=False, num_workers=4, pin_memory=True)
     
     print(f"Train samples: {len(train_dataset)}")
     print(f"Val samples: {len(val_dataset)}")
     
-    # Create model
     print("\nCreating model...")
-    model = DiffusionModel(
-        n_layers=6,
-        n_heads=8,
-        dropout=0.1
-    ).to(device)
+    model = DiffusionModel(n_layers=6, n_heads=8, dropout=0.1).to(device)
     
     total_params = sum(p.numel() for p in model.parameters())
     print(f"Total parameters: {total_params:,}")
     
-    # Create noise scheduler
+    ema = ExponentialMovingAverage(model.parameters(), decay=0.9999)
+    print("✓ Created EMA with decay=0.9999")
+    
     noise_scheduler = CosineNoiseScheduler(timesteps=1000).to(device)
     
-    # Optimizer
-    optimizer = torch.optim.AdamW(
-        model.parameters(),
-        lr=1e-4,
-        weight_decay=0.01
-    )
+    optimizer = torch.optim.AdamW(model.parameters(), lr=1e-4, weight_decay=0.01)
     
-    # Learning rate scheduler
-    lr_scheduler = torch.optim.lr_scheduler.ReduceLROnPlateau(
+    num_epochs = 100
+    total_steps = num_epochs * len(train_loader)
+    lr_scheduler = OneCycleLR(
         optimizer,
-        mode='min',
-        factor=0.5,
-        patience=5,
+        max_lr=1e-4,
+        total_steps=total_steps,
+        pct_start=0.05,
+        anneal_strategy='cos',
+        div_factor=25.0,
+        final_div_factor=1000.0
     )
+    print(f"✓ Created OneCycleLR with {total_steps} total steps")
     
-    # Train
+    start_epoch = 1
+    best_val_loss = float('inf')
+    patience_counter = 0
+    
+    checkpoint_path = os.path.join(save_dir, 'latest_checkpoint.pth')
+    
+    if os.path.exists(checkpoint_path):
+        print(f"\n{'='*80}")
+        print(f"🔄 FOUND EXISTING CHECKPOINT!")
+        print(f"{'='*80}")
+        
+        try:
+            start_epoch, best_val_loss, patience_counter = load_checkpoint(checkpoint_path, model, optimizer, lr_scheduler, ema)
+            print("✅ Successfully resumed training from checkpoint")
+        except Exception as e:
+            print(f"❌ Failed to load checkpoint: {e}")
+            print("Starting training from scratch...")
+            start_epoch = 1
+            best_val_loss = float('inf')
+            patience_counter = 0
+    else:
+        print(f"\nNo existing checkpoint found")
+        print("Starting training from scratch...")
+    
     print("\nStarting training...")
     train(
         model=model,
@@ -380,8 +392,12 @@ if __name__ == "__main__":
         noise_scheduler=noise_scheduler,
         train_dataset=train_dataset,
         device=device,
-        num_epochs=100,
-        save_dir='checkpoints',
-        vis_dir='visualizations',
-        patience=10
+        num_epochs=num_epochs,
+        save_dir=save_dir,
+        vis_dir=vis_dir,
+        patience=10,
+        start_epoch=start_epoch,
+        best_val_loss=best_val_loss,
+        patience_counter=patience_counter,
+        ema=ema
     )

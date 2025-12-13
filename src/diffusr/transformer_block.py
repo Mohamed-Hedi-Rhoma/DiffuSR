@@ -1,6 +1,7 @@
 import torch
 import torch.nn as nn
 import torch.nn.functional as F 
+from diffusr.adagn import AdaGN
 
 
 class TransformerBlock(nn.Module):
@@ -10,7 +11,7 @@ class TransformerBlock(nn.Module):
         self.n_embd = n_embd
         self.n_head = n_head
         self.head_dim = n_embd // n_head  # Calculate head dimension
-        
+        self.adagn = AdaGN(n_embd)
         # Layer normalizations
         self.norm_layer1 = nn.LayerNorm(n_embd)
         self.norm_layer2 = nn.LayerNorm(n_embd)  
@@ -27,7 +28,7 @@ class TransformerBlock(nn.Module):
         self.K_cross_attention = nn.Linear(n_embd, n_embd)  
         self.V_cross_attention = nn.Linear(n_embd, n_embd)
         self.out_cross_attention = nn.Linear(n_embd, n_embd)  # Output projection
-        
+        self.input_projection = nn.Linear(n_embd * 2, n_embd)
         # MLP
         self.mlp = nn.Sequential(
             nn.Linear(n_embd, n_embd * 4),
@@ -44,7 +45,8 @@ class TransformerBlock(nn.Module):
         
         batch_size, patch_size, embd = landsat_image.shape
         _, context_len, _ = modis_context.shape  # Get context length (1282)
-        
+        if embd!=self.n_embd:
+            landsat_image = self.input_projection(landsat_image)  # [B, 1024, 1024] → [B, 1024, 512]
         # ==========================================
         # STEP 1: SELF-ATTENTION
         # ==========================================
@@ -118,8 +120,8 @@ class TransformerBlock(nn.Module):
         # STEP 3: TIME INJECTION
         # ==========================================
         
-        time = time.unsqueeze(1)  # [B, 512] → [B, 1, 512]
-        out_time = out_cross + time  # [B, 1024, 512] + [B, 1, 512] (broadcast)
+        out_time = self.adagn(out_cross, time)  # [B, 1024, 512]
+
         
         # ==========================================
         # STEP 4: FEEDFORWARD (MLP)
