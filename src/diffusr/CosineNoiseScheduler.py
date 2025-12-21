@@ -1,6 +1,8 @@
 import torch
 import torch.nn as nn
 import numpy as np
+import matplotlib.pyplot as plt
+import os
 
 class CosineNoiseScheduler(nn.Module):
     def __init__(self, timesteps=1000, s=0.008):
@@ -47,74 +49,29 @@ class CosineNoiseScheduler(nn.Module):
     
     def remove_noise(self, x_t, predicted_noise, t):
         """
-        IMPROVED DDPM sampling with numerical stability fixes:
-        1. Predict x_0 first
-        2. Clip x_0 to prevent explosion (based on your data range: [-0.678, 1.112])
-        3. Use clipped x_0 to compute x_{t-1}
-        
-        This avoids division by near-zero alpha_t values
+        Remove noise - simplified CORRECT version using DDIM
         """
-        
-        # Get alpha values
-        sqrt_alpha_cumprod_t = self.sqrt_alphas_cumprod[t].view(-1, 1, 1, 1)
-        sqrt_one_minus_alpha_cumprod_t = self.sqrt_one_minus_alphas_cumprod[t].view(-1, 1, 1, 1)
-        
-        # Step 1: Predict x_0 (clean image)
-        pred_x0 = (x_t - sqrt_one_minus_alpha_cumprod_t * predicted_noise) / sqrt_alpha_cumprod_t
-        
-        # Debug at key timesteps
-        """if t[0] in [999, 750, 500, 250, 100, 50, 10, 0]:
-            print(f"\n  [BEFORE CLIPPING] t={t[0]}")
-            print(f"    pred_x0 range: [{pred_x0.min().item():.2f}, {pred_x0.max().item():.2f}]")"""
-        
-        # CRITICAL FIX: Clip predicted x_0 for numerical stability
-        # Your standardized data range: Landsat [-0.628, 1.112], MODIS [-0.678, 0.779]
-        # Clipping to [-5, 5] provides safe margin (3-5x observed range)
-        # while preventing numerical explosions
-        pred_x0 = torch.clamp(pred_x0, -3.0, 3.0)
-        
-        """if t[0] in [999, 750, 500, 250, 100, 50, 10, 0]:
-            print(f"  [AFTER CLIPPING] t={t[0]}")
-            print(f"    pred_x0 range: [{pred_x0.min().item():.2f}, {pred_x0.max().item():.2f}]")"""
-        
-        # At t=0, return the predicted clean image
+        # At t=0, return predicted x_0 directly
         if t[0] == 0:
-            """print(f"  [T=0 PATH] Returning clipped pred_x0")"""
+            sqrt_alpha_cumprod_t = self.sqrt_alphas_cumprod[t].view(-1, 1, 1, 1)
+            sqrt_one_minus_alpha_cumprod_t = self.sqrt_one_minus_alphas_cumprod[t].view(-1, 1, 1, 1)
+            pred_x0 = (x_t - sqrt_one_minus_alpha_cumprod_t * predicted_noise) / sqrt_alpha_cumprod_t
+            pred_x0 = torch.clamp(pred_x0, -3.0, 3.0)
             return pred_x0
         
-        # Step 2: Compute x_{t-1} using the CLIPPED x_0
-        # Using the posterior mean formula from DDPM paper
-        alpha_cumprod_t = self.alphas_cumprod[t].view(-1, 1, 1, 1)
-        alpha_cumprod_t_prev = self.alphas_cumprod[t - 1].view(-1, 1, 1, 1)
-        beta_t = self.betas[t].view(-1, 1, 1, 1)
+        # Get values for current and previous timestep
+        sqrt_alpha_cumprod_t = self.sqrt_alphas_cumprod[t].view(-1, 1, 1, 1)
+        sqrt_one_minus_alpha_cumprod_t = self.sqrt_one_minus_alphas_cumprod[t].view(-1, 1, 1, 1)
+        sqrt_alpha_cumprod_t_prev = self.sqrt_alphas_cumprod[t - 1].view(-1, 1, 1, 1)
         
-        # Posterior mean coefficients
-        coef1 = torch.sqrt(alpha_cumprod_t_prev) * beta_t / (1 - alpha_cumprod_t)
-        coef2 = torch.sqrt(self.alphas[t].view(-1, 1, 1, 1)) * (1 - alpha_cumprod_t_prev) / (1 - alpha_cumprod_t)
+        # Predict x_0 from x_t
+        pred_x0 = (x_t - sqrt_one_minus_alpha_cumprod_t * predicted_noise) / sqrt_alpha_cumprod_t
+        pred_x0 = torch.clamp(pred_x0, -3.0, 3.0)
         
-        # Compute mean
-        mean = coef1 * pred_x0 + coef2 * x_t
+        # Compute x_{t-1} using DDIM formula (deterministic, simpler)
+        sqrt_one_minus_alpha_cumprod_t_prev = self.sqrt_one_minus_alphas_cumprod[t - 1].view(-1, 1, 1, 1)
+        x_t_prev = sqrt_alpha_cumprod_t_prev * pred_x0 + sqrt_one_minus_alpha_cumprod_t_prev * predicted_noise
         
-        """if t[0] in [999, 750, 500, 250, 100, 50, 10]:
-            print(f"  [STABLE FORMULA] t={t[0]}")
-            print(f"    coef1 (for x_0): {coef1[0,0,0,0].item():.6f}")
-            print(f"    coef2 (for x_t): {coef2[0,0,0,0].item():.6f}")
-            print(f"    mean range: [{mean.min().item():.2f}, {mean.max().item():.2f}]")"""
-        
-        # Posterior variance (simplified: using beta_t)
-        variance = beta_t
-        
-        # Add noise (stochastic sampling)
-        noise = torch.randn_like(x_t)
-        noise_term = torch.sqrt(variance) * noise
-        
-        result = mean + noise_term
-        
-        """if t[0] in [999, 750, 500, 250, 100, 50, 10]:
-            print(f"    variance: {variance[0,0,0,0].item():.6f}")
-            print(f"    noise_term range: [{noise_term.min().item():.2f}, {noise_term.max().item():.2f}]")
-            print(f"    final x_{{t-1}} range: [{result.min().item():.2f}, {result.max().item():.2f}]")"""
-        
-        return result
+        return x_t_prev
 
 

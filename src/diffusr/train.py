@@ -16,7 +16,7 @@ from tqdm import tqdm
 import matplotlib.pyplot as plt
 import numpy as np
 import random
-
+from torch.cuda.amp import autocast, GradScaler
 
 def load_checkpoint(checkpoint_path, model, optimizer, lr_scheduler, ema=None):
     """Load checkpoint and resume training"""
@@ -46,10 +46,22 @@ def load_checkpoint(checkpoint_path, model, optimizer, lr_scheduler, ema=None):
     return start_epoch, best_val_loss, patience_counter
 
 
-def train_one_epoch(model, dataloader, optimizer, lr_scheduler, noise_scheduler, device, epoch, ema=None):
-    """Train for one epoch"""
+def spectral_angle_loss(pred, target):
+    """Spectral Angle Mapper loss for satellite imagery"""
+    pred_norm = F.normalize(pred, dim=1, eps=1e-8)
+    target_norm = F.normalize(target, dim=1, eps=1e-8)
+    cos_sim = (pred_norm * target_norm).sum(dim=1)
+    cos_sim = torch.clamp(cos_sim, -1.0, 1.0)
+    angle = torch.acos(cos_sim)
+    return angle.mean()
+
+
+def train_one_epoch(model, dataloader, optimizer, lr_scheduler, noise_scheduler, device, epoch, ema=None, scaler=None, max_grad_norm=1.0):
     model.train()
-    total_loss = 0
+    total_noise_loss = 0
+    total_x0_loss = 0
+    total_sam_loss = 0
+    total_combined_loss = 0
     
     pbar = tqdm(dataloader, desc=f"Epoch {epoch} [Train]")
     
@@ -66,29 +78,66 @@ def train_one_epoch(model, dataloader, optimizer, lr_scheduler, noise_scheduler,
         landsat_noisy = noise_scheduler.add_noise(landsat_clean, noise, t)
         
         predicted_noise = model(landsat_noisy, modis_250, modis_500, angles_modis, angles_landsat, t)
-        loss = F.mse_loss(predicted_noise, noise)
+        
+        # Loss 1: Noise prediction
+        noise_loss = F.mse_loss(predicted_noise, noise)
+        
+        # Loss 2: X0 reconstruction
+        sqrt_alpha_t = noise_scheduler.sqrt_alphas_cumprod[t].view(-1, 1, 1, 1)
+        sqrt_one_minus_alpha_t = noise_scheduler.sqrt_one_minus_alphas_cumprod[t].view(-1, 1, 1, 1)
+        pred_x0 = (landsat_noisy - sqrt_one_minus_alpha_t * predicted_noise) / sqrt_alpha_t
+        pred_x0 = torch.clamp(pred_x0, -3.0, 3.0)
+        x0_loss = F.mse_loss(pred_x0, landsat_clean)
+        
+        # Loss 3: Spectral angle
+        sam_loss = spectral_angle_loss(pred_x0, landsat_clean)
+        
+        # Combined loss
+        combined_loss = noise_loss + 0.3 * x0_loss + 0.1 * sam_loss
         
         optimizer.zero_grad()
-        loss.backward()
-        torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm=1.0)
+        combined_loss.backward()
+        
+        torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm=max_grad_norm)
+        
         optimizer.step()
         lr_scheduler.step()
         
         if ema is not None:
             ema.update()
         
-        total_loss += loss.item()
-        pbar.set_postfix({'loss': loss.item(), 'lr': optimizer.param_groups[0]['lr']})
+        total_noise_loss += noise_loss.item()
+        total_x0_loss += x0_loss.item()
+        total_sam_loss += sam_loss.item()
+        total_combined_loss += combined_loss.item()
+        
+        pbar.set_postfix({
+            'loss': combined_loss.item(),
+            'noise': noise_loss.item(),
+            'x0': x0_loss.item(),
+            'sam': sam_loss.item(),
+            'lr': optimizer.param_groups[0]['lr']
+        })
     
-    avg_loss = total_loss / len(dataloader)
-    return avg_loss
+    avg_noise_loss = total_noise_loss / len(dataloader)
+    avg_x0_loss = total_x0_loss / len(dataloader)
+    avg_sam_loss = total_sam_loss / len(dataloader)
+    avg_combined_loss = total_combined_loss / len(dataloader)
+    
+    return avg_combined_loss, avg_noise_loss, avg_x0_loss, avg_sam_loss
 
 
 @torch.no_grad()
 def validate(model, dataloader, noise_scheduler, device, epoch, ema=None):
     """Validate the model"""
     model.eval()
-    total_loss = 0
+    total_noise_loss = 0
+    total_x0_loss = 0
+    total_sam_loss = 0
+    total_combined_loss = 0
+    
+    all_pred_x0 = []
+    all_gt_x0 = []
     
     pbar = tqdm(dataloader, desc=f"Epoch {epoch} [Val]")
     
@@ -108,13 +157,78 @@ def validate(model, dataloader, noise_scheduler, device, epoch, ema=None):
             landsat_noisy = noise_scheduler.add_noise(landsat_clean, noise, t)
             
             predicted_noise = model(landsat_noisy, modis_250, modis_500, angles_modis, angles_landsat, t)
-            loss = F.mse_loss(predicted_noise, noise)
             
-            total_loss += loss.item()
-            pbar.set_postfix({'loss': loss.item()})
+            # Loss 1: Noise prediction
+            noise_loss = F.mse_loss(predicted_noise, noise)
+            
+            # Loss 2: X0 reconstruction
+            sqrt_alpha_t = noise_scheduler.sqrt_alphas_cumprod[t].view(-1, 1, 1, 1)
+            sqrt_one_minus_alpha_t = noise_scheduler.sqrt_one_minus_alphas_cumprod[t].view(-1, 1, 1, 1)
+            pred_x0 = (landsat_noisy - sqrt_one_minus_alpha_t * predicted_noise) / sqrt_alpha_t
+            pred_x0 = torch.clamp(pred_x0, -3.0, 3.0)
+            x0_loss = F.mse_loss(pred_x0, landsat_clean)
+            
+            # Loss 3: Spectral angle
+            sam_loss = spectral_angle_loss(pred_x0, landsat_clean)
+            
+            # Combined loss
+            combined_loss = noise_loss + 0.3 * x0_loss + 0.1 * sam_loss
+            
+            total_noise_loss += noise_loss.item()
+            total_x0_loss += x0_loss.item()
+            total_sam_loss += sam_loss.item()
+            total_combined_loss += combined_loss.item()
+            
+            all_pred_x0.append(pred_x0.cpu())
+            all_gt_x0.append(landsat_clean.cpu())
+            
+            pbar.set_postfix({
+                'loss': combined_loss.item(),
+                'noise': noise_loss.item(),
+                'x0': x0_loss.item(),
+                'sam': sam_loss.item()
+            })
     
-    avg_loss = total_loss / len(dataloader)
-    return avg_loss
+    avg_noise_loss = total_noise_loss / len(dataloader)
+    avg_x0_loss = total_x0_loss / len(dataloader)
+    avg_sam_loss = total_sam_loss / len(dataloader)
+    avg_combined_loss = total_combined_loss / len(dataloader)
+    
+    # Compute band statistics
+    all_pred_x0 = torch.cat(all_pred_x0, dim=0)
+    all_gt_x0 = torch.cat(all_gt_x0, dim=0)
+    
+    print(f"\n{'='*80}")
+    print(f"VALIDATION BAND STATISTICS (Epoch {epoch})")
+    print(f"{'='*80}")
+    
+    band_names = ['Blue', 'Green', 'Red', 'NIR', 'SWIR1', 'SWIR2']
+    
+    for band_idx, band_name in enumerate(band_names):
+        pred_band = all_pred_x0[:, band_idx, :, :]
+        gt_band = all_gt_x0[:, band_idx, :, :]
+        
+        pred_mean = pred_band.mean().item()
+        pred_std = pred_band.std().item()
+        pred_min = pred_band.min().item()
+        pred_max = pred_band.max().item()
+        
+        gt_mean = gt_band.mean().item()
+        gt_std = gt_band.std().item()
+        gt_min = gt_band.min().item()
+        gt_max = gt_band.max().item()
+        
+        mse = F.mse_loss(pred_band, gt_band).item()
+        mae = F.l1_loss(pred_band, gt_band).item()
+        
+        print(f"\n{band_name:6s}:")
+        print(f"  Ground Truth  - Mean: {gt_mean:7.4f}, Std: {gt_std:7.4f}, Min: {gt_min:7.4f}, Max: {gt_max:7.4f}")
+        print(f"  Predicted     - Mean: {pred_mean:7.4f}, Std: {pred_std:7.4f}, Min: {pred_min:7.4f}, Max: {pred_max:7.4f}")
+        print(f"  Difference    - MSE: {mse:7.4f}, MAE: {mae:7.4f}")
+    
+    print(f"\n{'='*80}\n")
+    
+    return avg_combined_loss, avg_noise_loss, avg_x0_loss, avg_sam_loss
 
 
 @torch.no_grad()
@@ -225,7 +339,9 @@ def train(
     start_epoch=1,
     best_val_loss=float('inf'),
     patience_counter=0,
-    ema=None
+    ema=None,
+    scaler=None,
+    num_vis_samples=6
 ):
     """Main training loop"""
     
@@ -238,21 +354,47 @@ def train(
     print(f"{'='*80}\n")
     
     val_iter = iter(val_loader)
-    fixed_val_batch = next(val_iter)
+    batch_size = val_loader.batch_size
+    num_batches_needed = (num_vis_samples + batch_size - 1) // batch_size
+    
+    collected_batches = []
+    for _ in range(num_batches_needed):
+        try:
+            collected_batches.append(next(val_iter))
+        except StopIteration:
+            break
+    
+    fixed_val_batch = {
+        'landsat_ref': torch.cat([b['landsat_ref'] for b in collected_batches], dim=0)[:num_vis_samples],
+        'modis_250_ref': torch.cat([b['modis_250_ref'] for b in collected_batches], dim=0)[:num_vis_samples],
+        'modis_500_ref': torch.cat([b['modis_500_ref'] for b in collected_batches], dim=0)[:num_vis_samples],
+        'landsat_angles': torch.cat([b['landsat_angles'] for b in collected_batches], dim=0)[:num_vis_samples],
+        'modis_angles': torch.cat([b['modis_angles'] for b in collected_batches], dim=0)[:num_vis_samples],
+    }
+    
+    print(f"✓ Prepared {fixed_val_batch['landsat_ref'].shape[0]} samples for visualization\n")
     
     for epoch in range(start_epoch, num_epochs + 1):
-        print(f"\n{'='*50}")
+        print(f"\n{'='*80}")
         print(f"Epoch {epoch}/{num_epochs}")
-        print(f"{'='*50}")
+        print(f"{'='*80}")
         
-        train_loss = train_one_epoch(model, train_loader, optimizer, lr_scheduler, noise_scheduler, device, epoch, ema)
-        print(f"Train Loss: {train_loss:.6f}")
+        train_loss, train_noise, train_x0, train_sam = train_one_epoch(model, train_loader, optimizer, lr_scheduler, noise_scheduler, device, epoch, ema, scaler)
+        print(f"\nTrain Losses:")
+        print(f"  Combined: {train_loss:.6f}")
+        print(f"  Noise:    {train_noise:.6f}")
+        print(f"  X0:       {train_x0:.6f}")
+        print(f"  SAM:      {train_sam:.6f}")
         
-        val_loss = validate(model, val_loader, noise_scheduler, device, epoch, ema)
-        print(f"Val Loss: {val_loss:.6f}")
+        val_loss, val_noise, val_x0, val_sam = validate(model, val_loader, noise_scheduler, device, epoch, ema)
+        print(f"\nValidation Losses:")
+        print(f"  Combined: {val_loss:.6f}")
+        print(f"  Noise:    {val_noise:.6f}")
+        print(f"  X0:       {val_x0:.6f}")
+        print(f"  SAM:      {val_sam:.6f}")
         
         current_lr = optimizer.param_groups[0]['lr']
-        print(f"Learning Rate: {current_lr:.6e}")
+        print(f"\nLearning Rate: {current_lr:.6e}")
         
         checkpoint = {
             'epoch': epoch,
@@ -268,7 +410,7 @@ def train(
         
         latest_path = os.path.join(save_dir, 'latest_checkpoint.pth')
         torch.save(checkpoint, latest_path)
-        print(f"✓ Saved checkpoint: {latest_path}")
+        print(f"\n✓ Saved checkpoint: {latest_path}")
         
         if val_loss < best_val_loss:
             best_val_loss = val_loss
@@ -285,25 +427,25 @@ def train(
             visualize_reconstruction(model, fixed_val_batch, noise_scheduler, train_dataset, device, epoch, vis_dir, ema)
         else:
             patience_counter += 1
-            print(f"No improvement for {patience_counter}/{patience} epochs")
+            print(f"\nNo improvement for {patience_counter}/{patience} epochs")
         
         if patience_counter >= patience:
-            print(f"\n{'='*50}")
+            print(f"\n{'='*80}")
             print(f"Early stopping triggered at epoch {epoch}")
             print(f"Best val loss: {best_val_loss:.6f}")
-            print(f"{'='*50}")
+            print(f"{'='*80}")
             break
     
-    print("\n" + "="*50)
+    print("\n" + "="*80)
     print("Training completed!")
     print(f"Best validation loss: {best_val_loss:.6f}")
     print(f"Checkpoints saved in: {save_dir}")
     print(f"Visualizations saved in: {vis_dir}")
-    print("="*50)
+    print("="*80)
 
 
 if __name__ == "__main__":
-    seed = 30
+    seed = 50
     random.seed(seed)
     np.random.seed(seed)
     torch.manual_seed(seed)
@@ -316,24 +458,24 @@ if __name__ == "__main__":
     print(f"Using device: {device}")
     print(f"Random seed: {seed}")
     
-    path_landsat = "/home/mrhouma/Documents/DiffuSR/landsat_data"
-    path_modis = "/home/mrhouma/Documents/DiffuSR/modis_data"
+    path_landsat = ""
+    path_modis = ""
     
-    save_dir = '/home/mrhouma/Documents/DiffuSR/checkpoints'
-    vis_dir = '/home/mrhouma/Documents/DiffuSR/visualizations'
+    save_dir = ''
+    vis_dir = ''
     
     print("\nCreating datasets...")
     train_dataset = DiffuSR(path_landsat=path_landsat, path_modis=path_modis, split="train", train_ratio=0.8, val_ratio=0.1, seed=seed)
     val_dataset = DiffuSR(path_landsat=path_landsat, path_modis=path_modis, split="val", train_ratio=0.8, val_ratio=0.1, seed=seed)
     
-    train_loader = DataLoader(train_dataset, batch_size=4, shuffle=True, num_workers=4, pin_memory=True)
-    val_loader = DataLoader(val_dataset, batch_size=4, shuffle=False, num_workers=4, pin_memory=True)
-    
+    train_loader = DataLoader(train_dataset, batch_size=2, shuffle=True, num_workers=4, pin_memory=True)
+    val_loader = DataLoader(val_dataset, batch_size=2, shuffle=False, num_workers=4, pin_memory=True)
+    scaler = GradScaler()
     print(f"Train samples: {len(train_dataset)}")
     print(f"Val samples: {len(val_dataset)}")
     
     print("\nCreating model...")
-    model = DiffusionModel(n_layers=6, n_heads=8, dropout=0.1).to(device)
+    model = DiffusionModel(n_layers=8, n_heads=8, dropout=0.1).to(device)
     
     total_params = sum(p.numel() for p in model.parameters())
     print(f"Total parameters: {total_params:,}")
@@ -346,6 +488,9 @@ if __name__ == "__main__":
     optimizer = torch.optim.AdamW(model.parameters(), lr=1e-4, weight_decay=0.01)
     
     num_epochs = 100
+    
+    accumulation_steps = 8
+    effective_batches_per_epoch = len(train_loader) // accumulation_steps
     total_steps = num_epochs * len(train_loader)
     lr_scheduler = OneCycleLR(
         optimizer,
@@ -395,9 +540,11 @@ if __name__ == "__main__":
         num_epochs=num_epochs,
         save_dir=save_dir,
         vis_dir=vis_dir,
-        patience=10,
+        patience=25,
         start_epoch=start_epoch,
         best_val_loss=best_val_loss,
         patience_counter=patience_counter,
-        ema=ema
+        ema=ema,
+        scaler=scaler,
+        num_vis_samples=6 
     )
