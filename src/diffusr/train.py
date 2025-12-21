@@ -47,14 +47,12 @@ def load_checkpoint(checkpoint_path, model, optimizer, lr_scheduler, ema=None):
 
 
 def spectral_angle_loss(pred, target):
-    """Spectral Angle Mapper loss for satellite imagery"""
+    """Stable SAM using 1 - cosine similarity"""
     pred_norm = F.normalize(pred, dim=1, eps=1e-8)
     target_norm = F.normalize(target, dim=1, eps=1e-8)
     cos_sim = (pred_norm * target_norm).sum(dim=1)
-    cos_sim = torch.clamp(cos_sim, -1.0, 1.0)
-    angle = torch.acos(cos_sim)
-    return angle.mean()
-
+    loss = (1 - cos_sim).mean()
+    return loss
 
 def train_one_epoch(model, dataloader, optimizer, lr_scheduler, noise_scheduler, device, epoch, ema=None, scaler=None, max_grad_norm=1.0):
     model.train()
@@ -93,7 +91,7 @@ def train_one_epoch(model, dataloader, optimizer, lr_scheduler, noise_scheduler,
         sam_loss = spectral_angle_loss(pred_x0, landsat_clean)
         
         # Combined loss
-        combined_loss = noise_loss + 0.3 * x0_loss + 0.1 * sam_loss
+        combined_loss = noise_loss + x0_loss + 0.5 * sam_loss
         
         optimizer.zero_grad()
         combined_loss.backward()
@@ -172,7 +170,7 @@ def validate(model, dataloader, noise_scheduler, device, epoch, ema=None):
             sam_loss = spectral_angle_loss(pred_x0, landsat_clean)
             
             # Combined loss
-            combined_loss = noise_loss + 0.3 * x0_loss + 0.1 * sam_loss
+            combined_loss = noise_loss +  x0_loss + 0.5 * sam_loss
             
             total_noise_loss += noise_loss.item()
             total_x0_loss += x0_loss.item()
