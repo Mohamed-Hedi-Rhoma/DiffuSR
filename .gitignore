@@ -4,3 +4,5 @@
 *.egg-info
 landsat_data
 modis_data
+auxiliary_data
+checkpoints

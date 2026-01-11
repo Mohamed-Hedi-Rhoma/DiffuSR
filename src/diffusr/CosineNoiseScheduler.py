@@ -56,7 +56,7 @@ class CosineNoiseScheduler(nn.Module):
             sqrt_alpha_cumprod_t = self.sqrt_alphas_cumprod[t].view(-1, 1, 1, 1)
             sqrt_one_minus_alpha_cumprod_t = self.sqrt_one_minus_alphas_cumprod[t].view(-1, 1, 1, 1)
             pred_x0 = (x_t - sqrt_one_minus_alpha_cumprod_t * predicted_noise) / sqrt_alpha_cumprod_t
-            pred_x0 = torch.clamp(pred_x0, -3.0, 3.0)
+            #pred_x0 = torch.clamp(pred_x0, -3.0, 3.0)
             return pred_x0
         
         # Get values for current and previous timestep
@@ -66,7 +66,7 @@ class CosineNoiseScheduler(nn.Module):
         
         # Predict x_0 from x_t
         pred_x0 = (x_t - sqrt_one_minus_alpha_cumprod_t * predicted_noise) / sqrt_alpha_cumprod_t
-        pred_x0 = torch.clamp(pred_x0, -3.0, 3.0)
+        #pred_x0 = torch.clamp(pred_x0, -3.0, 3.0)
         
         # Compute x_{t-1} using DDIM formula (deterministic, simpler)
         sqrt_one_minus_alpha_cumprod_t_prev = self.sqrt_one_minus_alphas_cumprod[t - 1].view(-1, 1, 1, 1)
